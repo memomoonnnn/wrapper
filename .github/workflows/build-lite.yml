@@ -323,7 +323,7 @@ jobs:
           set -euo pipefail
           while IFS= read -r -d '' binary; do
             file "$binary" | grep -q 'Mach-O' || continue
-            lipo -verify_arch arm64 "$binary"
+            lipo "$binary" -verify_arch arm64
             codesign --verify --strict "$binary"
             bad="$(otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -Ev '^(@|/System/Library/|/usr/lib/)' || true)"
             if [[ -n "$bad" ]]; then
@@ -331,7 +331,7 @@ jobs:
               exit 1
             fi
           done < <(find pkg/qemu/bin pkg/qemu/lib -type f -print0)
-          lipo -verify_arch arm64 pkg/wrapper-lite-qemu
+          lipo pkg/wrapper-lite-qemu -verify_arch arm64
           codesign --verify --strict pkg/wrapper-lite-qemu
           pkg/qemu/bin/qemu-system-x86_64 --version
 
