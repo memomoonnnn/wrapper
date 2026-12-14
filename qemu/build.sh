@@ -49,7 +49,7 @@ echo "[build] extracting busybox..."
 dpkg-deb -x "$BUSYBOX_DEB" "$STAGE"
 
 echo "[build] copying rootfs (this may take a moment)..."
-(cd "$ROOTFS_DIR" && tar --exclude=./dev --exclude=./proc --exclude=./data -cf - .) | (cd "$STAGE" && tar -xf -)
+(cd "$ROOTFS_DIR" && tar --exclude=.DS_Store -cf - ./system) | (cd "$STAGE" && tar -xf -)
 
 echo "[build] installing init..."
 install -m 0755 "${OUT_DIR}/init" "$STAGE/init"

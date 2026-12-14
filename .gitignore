@@ -106,6 +106,7 @@ wrapper-lite-qemu.exe
 
 # QEMU generated assets
 qemu/data.img
+qemu/.lite-qemu-args*
 qemu/lite-initramfs.cpio.gz
 qemu/vmlinuz-lite-qemu
 qemu/bin/
@@ -117,3 +118,5 @@ run
 run.cpp
 build-run.sh
 build-run/
+notes/
+.dsh-progress/

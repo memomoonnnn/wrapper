@@ -43,7 +43,9 @@ arguments, the kernel command line, or `data.img`.
 
 Launcher options are consumed on the host. Other arguments are forwarded
 line-by-line to wrapper-lite inside the guest through QEMU fw_cfg and stored
-only in the initramfs.
+in the initramfs. Use one launcher per package. Host forwarding binds only to
+`127.0.0.1`. Authenticated proxy URLs and file-based 2FA are rejected.
+The guest exits if the data disk cannot be mounted or the configuration is missing.
 
 ## Acceleration
 
@@ -75,6 +77,7 @@ Windows WHPX uses:
 | `GUEST_PORT` | `12340` | guest port |
 | `MEMORY` | `512` | guest memory in MB |
 | `SMP` | `2` | guest CPU count |
+| `LITE_DNS` | — | forwarded to the guest as `--dns` (the guest itself defaults to slirp DNS at `10.0.2.3`) |
 | `LITE_QEMU_ACCEL` | auto | force acceleration |
 | `QEMU_BIN` | auto | QEMU binary path |
 

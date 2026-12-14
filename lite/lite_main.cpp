@@ -1,6 +1,7 @@
 #include "lite.h"
 #include "import.h"
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -46,10 +47,15 @@ static std::string g_device_info_prefix = "Music/5.0.2/Android/10/Pixel 8/766331
 static std::string g_default_android_id = "e82320052964d21a";
 static std::string g_device_info_override;
 static std::string g_resolved_device_info;
+/* Android ID for the current run: the last field of the device info string. */
+static std::string g_android_id;
 static std::string g_base_dir = "data";
 static std::string g_log_level = "info";
 static std::string g_log_file;
 static int g_token_refresh_interval = 1800;
+static bool g_cors_enabled = false;
+static std::string g_dns_servers;
+static std::string g_ca_bundle;
 
 /* ---- Token state and background refresh ---- */
 static std::mutex g_tokens_mutex;
@@ -128,7 +134,14 @@ static std::string hash_android_id(const std::string& username) {
 }
 
 static std::string resolve_device_info(const std::string& username) {
-    if (!g_device_info_override.empty()) return g_device_info_override;
+    if (!g_device_info_override.empty()) {
+        /* An explicit device info string ends with the Android ID; without a
+           ninth field there is no ID to report, so keep the built-in one. */
+        size_t pos = g_device_info_override.rfind('/');
+        g_android_id = pos == std::string::npos ? g_default_android_id
+                                                : g_device_info_override.substr(pos + 1);
+        return g_device_info_override;
+    }
 
     std::string androidId;
     if (!username.empty()) {
@@ -151,6 +164,7 @@ static std::string resolve_device_info(const std::string& username) {
         }
         if (androidId.empty()) androidId = g_default_android_id;
     }
+    g_android_id = androidId;
     return g_device_info_prefix + "/" + androidId;
 }
 
@@ -162,8 +176,13 @@ static void load_token_cache() {
     std::lock_guard<std::mutex> lock(g_tokens_mutex);
     g_tokens.base_dir = g_base_dir;
     g_tokens.load();
-    if (g_tokens.music_token.empty()) g_tokens.music_token = get_music_token();
-    if (g_tokens.storefront_id.empty()) g_tokens.storefront_id = get_storefront();
+    /* The individual token files are the canonical store (they are what users
+       and other tools edit); the JSON cache only fills in what they lack, so
+       a hand-written MUSIC_TOKEN is never overridden by a stale cache. */
+    std::string fileMusic = get_music_token();
+    std::string fileStorefront = get_storefront();
+    if (!fileMusic.empty()) g_tokens.music_token = fileMusic;
+    if (!fileStorefront.empty()) g_tokens.storefront_id = fileStorefront;
     g_tokens.storefront_id = normalize_storefront_id(g_tokens.storefront_id);
     /* leave storefront empty when not logged in; do not invent "us" */
 }
@@ -227,7 +246,6 @@ static std::string b64_encode(const uint8_t* data, size_t len) {
     return out;
 }
 
-
 /* ============================== */
 /*     HTTP Handlers              */
 /* ============================== */
@@ -239,7 +257,8 @@ static void handle_m3u8(const httplib::Request& req, httplib::Response& res) {
         return;
     }
 
-    std::string m3u8 = get_m3u8(adamId);
+    std::vector<AssetSinfGroup> sinf_groups;
+    std::string m3u8 = get_m3u8_with_sinfs(adamId, &sinf_groups);
     if (m3u8.empty()) {
         res.set_content(json_error(404, "failed to get m3u8"), "application/json");
         return;
@@ -248,6 +267,24 @@ static void handle_m3u8(const httplib::Request& req, httplib::Response& res) {
     cJSON* data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "adamId", adamId.c_str());
     cJSON_AddStringToObject(data, "m3u8", m3u8.c_str());
+    /* Per-asset sinf2 from the same purchase response. Each blob is
+       re-wrapped for this request, so it is only valid right now. */
+    cJSON* asset_arr = cJSON_AddArrayToObject(data, "assets");
+    for (const auto& group : sinf_groups) {
+        cJSON* asset_obj = cJSON_CreateObject();
+        cJSON_AddStringToObject(asset_obj, "url", group.url.c_str());
+        cJSON* sinf_arr = cJSON_AddArrayToObject(asset_obj, "sinfs");
+        for (const auto& entry : group.sinfs) {
+            cJSON* sinf_obj = cJSON_CreateObject();
+            cJSON_AddNumberToObject(sinf_obj, "id", entry.id);
+            cJSON_AddNumberToObject(sinf_obj, "sinf2Len", (double)entry.sinf2.size());
+            const std::string sinf2_b64 =
+                b64_encode((const uint8_t*)entry.sinf2.data(), entry.sinf2.size());
+            cJSON_AddStringToObject(sinf_obj, "sinf2", sinf2_b64.c_str());
+            cJSON_AddItemToArray(sinf_arr, sinf_obj);
+        }
+        cJSON_AddItemToArray(asset_arr, asset_obj);
+    }
     res.set_content(json_success(data), "application/json");
 }
 
@@ -273,8 +310,9 @@ static void handle_key(const httplib::Request& req, httplib::Response& res) {
 
     uint8_t cap_ctx[0x8000], cap_state[0x2100];
     uint64_t rcx = 0, rax = 0, rdx = 0, r9 = 0, rbp = 0;
+    std::string contentKeyBin;
     std::string contentKey = get_key(adamId, uri, cap_ctx, cap_state,
-                                              &rcx, &rax, &rdx, &r9, &rbp);
+                                              &rcx, &rax, &rdx, &r9, &rbp, &contentKeyBin);
     if (contentKey.empty()) {
         res.set_content(json_error(500, "key retrieval failed"), "application/json");
         return;
@@ -283,7 +321,17 @@ static void handle_key(const httplib::Request& req, httplib::Response& res) {
     cJSON* data = cJSON_CreateObject();
     cJSON_AddStringToObject(data, "adamId", adamId.c_str());
     cJSON_AddStringToObject(data, "keyUri", uri.c_str());
+    /* The KD engine converts the CKC it just fetched into the short
+       contentKey a CDM consumes, so report that one; without a captured
+       conversion the raw CKC is returned. */
+    if (!contentKeyBin.empty()) {
+        contentKey = b64_encode((const uint8_t*)contentKeyBin.data(), contentKeyBin.size());
+    } else {
+        LOG_WARN("no KD conversion captured; returning the raw CKC");
+    }
     cJSON_AddStringToObject(data, "contentKey", contentKey.c_str());
+    cJSON_AddStringToObject(data, "device_id", g_android_id.c_str());
+
     if (rcx || rax || rdx || r9 || rbp) {
         cJSON_AddStringToObject(data, "ctx", b64_encode(cap_ctx, 0x8000).c_str());
         cJSON_AddStringToObject(data, "state", b64_encode(cap_state, 0x2100).c_str());
@@ -467,7 +515,9 @@ static void print_usage() {
     LOG_INFO("usage: lite [--login user:pass | --login-stdin] [--host 127.0.0.1] [--port 12340]");
     LOG_INFO("            [--device-info STR] [--base-dir data] [--proxy URL] [--debug]");
     LOG_INFO("            [--log-level debug|info|warn|error] [--log-file PATH]");
-    LOG_INFO("            [--token-refresh-interval SECONDS]");
+    LOG_INFO("            [--token-refresh-interval SECONDS] [--cors]");
+    LOG_INFO("            [--dns ip[,ip...]] [--ca-bundle PATH]");
+    LOG_INFO("            [--tls auto|1.3|default]");
 }
 
 static LogLevel parse_log_level(const std::string& s) {
@@ -487,16 +537,24 @@ int main(int argc, char* argv[]) {
     const char* args_file = getenv("LITE_ARGS_FILE");
     if (args_file && *args_file) {
         std::ifstream af(args_file);
+        if (!af) return 1;
         std::string line;
         while (std::getline(af, line)) {
             if (!line.empty() && (line.back() == '\r')) line.pop_back();
-                        line.erase(std::remove_if(line.begin(), line.end(), [](char c){ return c == 0; }), line.end());
+            line.erase(std::remove_if(line.begin(), line.end(), [](char c){ return c == 0; }), line.end());
             if (line.empty()) continue;
             size_t b = line.find_first_not_of(" 	");
             if (b == std::string::npos) continue;
             size_t e = line.find_last_not_of(" 	");
             line = line.substr(b, e - b + 1);
             if (!line.empty()) cmdline_args.push_back(line);
+        }
+        if (af.bad() || cmdline_args.size() == 1) return 1;
+        for (const auto& option : cmdline_args) {
+            if (option == "--login" || option == "--code-from-file") {
+                LOG_ERROR("QEMU login requires --login-stdin");
+                return 1;
+            }
         }
     } else {
         for (int i = 1; i < argc; i++) cmdline_args.push_back(argv[i]);
@@ -505,11 +563,12 @@ int main(int argc, char* argv[]) {
         std::string arg = cmdline_args[i];
         if (arg == "--host" && i + 1 < cmdline_args.size()) g_host = cmdline_args[++i];
         else if (arg == "--port" && i + 1 < cmdline_args.size()) g_port = atoi(cmdline_args[++i].c_str());
-        else if (arg == "--debug") { g_log_level = "debug"; g_ssl_verify_disabled = true; }
+        else if (arg == "--debug") g_log_level = "debug";
         else if (arg == "--code-from-file") g_code_from_file = true;
         else if (arg == "--log-level" && i + 1 < cmdline_args.size()) g_log_level = cmdline_args[++i];
         else if (arg == "--log-file" && i + 1 < cmdline_args.size()) g_log_file = cmdline_args[++i];
         else if (arg == "--token-refresh-interval" && i + 1 < cmdline_args.size()) g_token_refresh_interval = atoi(cmdline_args[++i].c_str());
+        else if (arg == "--cors") g_cors_enabled = true;
         else if (arg == "--proxy" && i + 1 < cmdline_args.size()) {
             g_proxy = cmdline_args[++i];
             setenv("all_proxy", g_proxy.c_str(), 1);
@@ -525,23 +584,59 @@ int main(int argc, char* argv[]) {
         }
         else if (arg == "--device-info" && i + 1 < cmdline_args.size()) g_device_info_override = cmdline_args[++i];
         else if (arg == "--base-dir" && i + 1 < cmdline_args.size()) g_base_dir = cmdline_args[++i];
+        else if (arg == "--dns" && i + 1 < cmdline_args.size()) g_dns_servers = cmdline_args[++i];
+        else if (arg == "--ca-bundle" && i + 1 < cmdline_args.size()) g_ca_bundle = cmdline_args[++i];
+        else if (arg == "--tls" && i + 1 < cmdline_args.size()) {
+            const std::string v = cmdline_args[++i];
+            if (v == "auto") g_tls_mode = TLS_MODE_AUTO;
+            else if (v == "1.3" || v == "13" || v == "tls1.3") g_tls_mode = TLS_MODE_13;
+            else if (v == "default" || v == "off") g_tls_mode = TLS_MODE_DEFAULT;
+            else {
+                LOG_ERROR("invalid --tls value (use auto, 1.3 or default)");
+                return 1;
+            }
+        }
         else if (arg == "--help" || arg == "-h") {
             print_usage();
             return 0;
         }
         else {
-            LOG_ERROR("unknown argument: %s", arg.c_str());
+            LOG_ERROR("unknown or incomplete argument");
             print_usage();
             return 1;
         }
     }
 
+    /* Environment fallbacks: command-line flags take precedence. */
+    if (g_dns_servers.empty()) {
+        const char* v = getenv("LITE_DNS");
+        if (v && *v) g_dns_servers = v;
+    }
+    if (g_ca_bundle.empty()) {
+        const char* v = getenv("LITE_CA_BUNDLE");
+        if (v && *v) g_ca_bundle = v;
+    }
+
     if (g_token_refresh_interval <= 0) g_token_refresh_interval = 1800;
     Logger::get().configure(parse_log_level(g_log_level), g_log_file, 5 * 1024 * 1024);
     set_base_dir(g_base_dir.c_str());
+    if (!g_dns_servers.empty()) set_dns_servers(g_dns_servers.c_str());
+    if (!g_ca_bundle.empty()) set_ca_bundle(g_ca_bundle.c_str());
+    if (access(get_ca_bundle(), R_OK) != 0) {
+        LOG_ERROR("CA bundle unavailable; check --ca-bundle");
+        return 1;
+    }
     g_tokens.base_dir = g_base_dir;
+    LOG_INFO("tls: %s",
+             g_tls_mode == TLS_MODE_13      ? "TLS 1.3 only"
+           : g_tls_mode == TLS_MODE_DEFAULT ? "library default"
+                                            : "TLS 1.3 preferred, default fallback");
 
     if (g_login_only) {
+        if (g_login_from_stdin && (g_code_from_file || !g_log_file.empty())) {
+            LOG_ERROR("stdin login cannot use file-based codes or logs");
+            return 1;
+        }
         std::string username;
         std::string password;
         if (g_login_from_stdin) {
@@ -550,7 +645,7 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             LOG_INFO("waiting for username and password on stdin");
-            if (!read_stdin_line(username, 512, false) || username.empty() ||
+            if (!read_stdin_line(username, 512, true) || username.empty() ||
                 !read_stdin_line(password, 4096, true) || password.empty()) {
                 LOG_ERROR("failed to read login credentials from stdin");
                 return 1;
@@ -602,7 +697,15 @@ int main(int argc, char* argv[]) {
         set_credentials(nullptr, nullptr);
 
         int status = 0;
-        waitpid(pid, &status, 0);
+        pid_t waited;
+        do {
+            waited = waitpid(pid, &status, 0);
+        } while (waited == -1 && errno == EINTR);
+        // Never turn a failed child into success by reading a previous login.
+        if (waited != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            LOG_ERROR("login failed");
+            return 1;
+        }
 
         /* Read token files (written by the child) into this clean process. */
         auto readFile = [](const std::string& path) {
@@ -658,11 +761,24 @@ int main(int argc, char* argv[]) {
     svr.set_payload_max_length(1 << 20);
     svr.set_tcp_nodelay(true);
 
-    svr.set_pre_routing_handler([](const httplib::Request& req, httplib::Response& res) {
-        (void)res;
-        LOG_INFO("request: %s %s", req.method.c_str(), req.target.c_str());
-        return httplib::Server::HandlerResponse::Unhandled;
-    });
+    /* CORS (opt-in via --cors; the API has no authentication): default
+       headers are copied into every response (handlers, error handler and
+       httplib's own 4xx/5xx), so browsers can call the API from any origin.
+       OPTIONS preflights (e.g. POST /license with a JSON body) are answered
+       with 204, including Chromium's Private Network Access opt-in so public
+       pages may reach a loopback/LAN instance. */
+    if (g_cors_enabled) {
+        svr.set_default_headers({
+            {"Access-Control-Allow-Origin", "*"},
+            {"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
+            {"Access-Control-Allow-Headers", "*"},
+            {"Access-Control-Max-Age", "86400"},
+        });
+        svr.Options(".*", [](const httplib::Request&, httplib::Response& res) {
+            res.set_header("Access-Control-Allow-Private-Network", "true");
+            res.status = 204;
+        });
+    }
 
     svr.Get("/m3u8", handle_m3u8);
     svr.Get("/key", handle_key);
@@ -695,8 +811,8 @@ int main(int argc, char* argv[]) {
     svr.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
         try {
             if (ep) std::rethrow_exception(ep);
-        } catch (const std::exception& e) {
-            LOG_ERROR("handler exception: %s", e.what());
+        } catch (const std::exception&) {
+            LOG_ERROR("handler exception");
         } catch (...) {
             LOG_ERROR("handler exception: unknown");
         }

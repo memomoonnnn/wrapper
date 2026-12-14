@@ -1,4 +1,5 @@
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -210,16 +211,37 @@ static int spawnAndWait(const std::vector<std::string>& args) {
         _exit(127);
     }
     int status = 0;
-    waitpid(pid, &status, 0);
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited == -1 && errno == EINTR);
+    if (waited != pid) return 1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 #endif
 }
 
-static void writeArgsFile(const std::string& path, const std::vector<std::string>& liteArgs) {
-    std::ofstream f(path, std::ios::out | std::ios::binary);
-    for (const auto& a : liteArgs) f << a << "\n";
+static bool validPort(const std::string& port) {
+    if (port.empty() || port.size() > 5 || port.find_first_not_of("0123456789") != std::string::npos)
+        return false;
+    const int n = std::atoi(port.c_str());
+    return n > 0 && n <= 65535;
 }
 
+static bool writeArgsFile(const std::string& path, const std::vector<std::string>& liteArgs) {
+    for (const auto& arg : liteArgs) {
+        if (arg.empty() || arg.find_first_of("\r\n") != std::string::npos ||
+            arg.find('@') != std::string::npos || arg == "--code-from-file" ||
+            arg == "--login" || arg.compare(0, 8, "--login=") == 0 ||
+            arg.find_first_of(" \t") == 0 || arg.find_last_of(" \t") == arg.size() - 1) return false;
+    }
+    FILE* f = std::fopen(path.c_str(), "wbx");
+    if (!f) return false;
+    for (const auto& a : liteArgs) std::fprintf(f, "%s\n", a.c_str());
+    const bool written = std::ferror(f) == 0;
+    if (std::fclose(f) == 0 && written) return true;
+    std::remove(path.c_str());
+    return false;
+}
 
 static std::vector<std::string> buildQemuArgs(const std::string& qemuBin,
                                               const std::string& accel,
@@ -326,14 +348,15 @@ int main(int argc, char** argv) {
     std::vector<std::string> liteArgs;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--login") {
+        if (a == "--login" || a.compare(0, 8, "--login=") == 0) {
             std::fprintf(stderr, "[run] --login exposes credentials; use --login-stdin instead\n");
             return 1;
         }
         bool wantsValue = (a == "--host" || a == "--host-port" || a == "--guest-port" ||
                            a == "--guest-host" || a == "--memory" || a == "--smp" ||
                            a == "--accel" || a == "--qemu-bin");
-        if (wantsValue && i + 1 < argc) {
+        if (wantsValue && i + 1 >= argc) return 1;
+        if (wantsValue) {
             std::string v = argv[++i];
             if (a == "--host") g_host = v;
             else if (a == "--host-port") g_hostPort = v;
@@ -348,6 +371,24 @@ int main(int argc, char** argv) {
         }
     }
 
+    /* The guest only receives arguments (an args file plus the kernel cmdline),
+       so a host-side LITE_DNS has to be forwarded as --dns. */
+    const char* dnsEnv = std::getenv("LITE_DNS");
+    if (dnsEnv && *dnsEnv) {
+        bool hasDns = false;
+        for (size_t i = 0; i < liteArgs.size(); ++i) {
+            if (liteArgs[i] == "--dns") { hasDns = true; break; }
+        }
+        if (!hasDns) {
+            liteArgs.push_back("--dns");
+            liteArgs.push_back(dnsEnv);
+        }
+    }
+
+    if (g_host != "127.0.0.1" || !validPort(g_hostPort) || !validPort(g_guestPort)) {
+        std::fprintf(stderr, "[run] use 127.0.0.1 and valid TCP ports\n");
+        return 1;
+    }
     std::string dir = executableDir();
     if (dir.empty()) dir = ".";
     std::string assetDir = dir + "/qemu";
@@ -373,7 +414,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::string argsFile = assetDir + "/.lite-qemu-args";
+    std::string argsFile = assetDir + "/.lite-qemu-args-" + std::to_string(getpid());
     /* The guest lite must listen on 0.0.0.0 (or --guest-host) for QEMU's
        user-mode hostfwd to reach it; append the launcher-managed settings so
        they win over any user-supplied lite arguments. */
@@ -382,7 +423,10 @@ int main(int argc, char** argv) {
         guestArgs.push_back("--base-dir"); guestArgs.push_back("/data");
         guestArgs.push_back("--host");     guestArgs.push_back(g_guestHost);
         guestArgs.push_back("--port");     guestArgs.push_back(g_guestPort);
-        writeArgsFile(argsFile, guestArgs);
+        if (!writeArgsFile(argsFile, guestArgs)) {
+            std::fprintf(stderr, "[run] invalid guest arguments or unwritable argument file\n");
+            return 1;
+        }
     }
 
     std::string accel = g_forcedAccel.empty() ? autoAccel() : g_forcedAccel;

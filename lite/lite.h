@@ -41,6 +41,7 @@ struct CurlEasy {
     bool setOptInt(int opt, int val);
     bool setOptPtr(int opt, void* ptr);
     bool setOptStr(int opt, const char* str);
+    bool setOptLong(int opt, long val);
     bool perform();
     long getResponseCode();
 };
@@ -59,7 +60,19 @@ constexpr int CURLOPT_SSL_VERIFYPEER = 64;
 constexpr int CURLOPT_SSL_VERIFYHOST = 81;
 constexpr int CURLOPT_FOLLOWLOCATION = 52;
 constexpr int CURLOPT_ACCEPT_ENCODING = 10102;
-constexpr int CURLINFO_RESPONSE_CODE = 0x2000002;
+constexpr int CURLOPT_CAINFO      = 10065;
+constexpr int CURLOPT_SSLVERSION = 32;
+constexpr int CURL_SSL_CONNECT_ERROR = 35;
+
+/* TLS handling for the dlopen'd libcurl: prefer 1.3 and fall back to the
+   library default, force 1.3 only, or leave the version alone. */
+extern int g_tls_mode;
+constexpr int TLS_MODE_AUTO    = 0;
+constexpr int TLS_MODE_13      = 1;
+constexpr int TLS_MODE_DEFAULT = 2;
+constexpr long CURL_SSLVERSION_DEFAULT = 0;
+constexpr long CURL_SSLVERSION_TLSv1_3 = 7;
+constexpr int CURLINFO_RESPONSE_CODE = 0x200002;
 
 struct CurlSlist {
     void* list;
@@ -97,7 +110,6 @@ std::string strfmt(const char* fmt, ...);
 /* ---- Android library interaction (lite_android.cpp) ---- */
 struct shared_ptr;
 extern struct shared_ptr g_reqCtx;
-extern bool g_ssl_verify_disabled;
 extern bool g_code_from_file;
 extern bool g_code_from_stdin;
 
@@ -108,12 +120,33 @@ bool login(struct shared_ptr ctx);
 void set_device_info(const char* device_info);
 void set_base_dir(const char* dir);
 void set_credentials(const char* user, const char* pass);
+/* Resolver list for the Android layer: "ip[,ip...]" (--dns / LITE_DNS). */
+void set_dns_servers(const char* list);
+/* CA bundle used when TLS verification is enabled. */
+void set_ca_bundle(const char* path);
+const char* get_ca_bundle();
 /* Align original wrapper: offline accounts use download path, online use play path. */
+/* sinf2 collected from the purchase response; see /m3u8. */
+struct SinfEntry {
+    int id;
+    std::string sinf2;
+};
+
+struct AssetSinfGroup {
+    std::string url;
+    std::vector<SinfEntry> sinfs;
+};
+
+std::string get_m3u8_with_sinfs(const std::string& adamId, std::vector<AssetSinfGroup>* out_sinfs);
+
 std::string get_m3u8(const std::string& adamId);
 std::string get_key(const std::string& adamId, const std::string& uri,
                              uint8_t* ctx, uint8_t* state,
                              uint64_t* rcx, uint64_t* rax, uint64_t* rdx,
-                             uint64_t* r9, uint64_t* rbp);
+                             uint64_t* r9, uint64_t* rbp,
+                             std::string* content_key_bin = nullptr);
+uint64_t kd_capture_seq();
+bool take_kd_capture(uint64_t after_seq, std::string* out, std::string* ckc, int* rc);
 std::string get_storefront();
 std::string get_music_token();
 std::string get_dev_token();

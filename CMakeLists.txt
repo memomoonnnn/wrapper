@@ -18,7 +18,7 @@ include(ExternalProject)
 FetchContent_Declare(
     cjson
     GIT_REPOSITORY https://github.com/DaveGamble/cJSON.git
-    GIT_TAG        v1.7.19
+    GIT_TAG        c859b25da02955fef659d658b8f324b5cde87be3 # v1.7.19
 )
 set(ENABLE_CJSON_TEST OFF CACHE BOOL "" FORCE)
 set(ENABLE_CJSON_UTILS OFF CACHE BOOL "" FORCE)
@@ -32,7 +32,7 @@ FetchContent_MakeAvailable(cjson)
 FetchContent_Declare(
   dobby
   GIT_REPOSITORY https://github.com/BepInEx/Dobby.git
-  GIT_TAG        master
+  GIT_TAG        9d271803881f467aabfc24593c7dcaeb710fe861
 )
 set(DOBBY_BUILD_TEST OFF CACHE BOOL "" FORCE)
 set(DOBBY_GENERATE_SHARED OFF CACHE BOOL "" FORCE)

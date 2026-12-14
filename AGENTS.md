@@ -1,6 +1,6 @@
 # AGENTS.md
 
-本仓库是 Get Oudio 使用的 wrapper-lite fork，上游来源为 `WorldObservationLog/wrapper`。同步上游前确认当前工作树、来源修订及代码差异，并核对相邻 `get-oudio` 的 `AppleMusicQEMUProcess`、`AppleMusicRuntimeManager` 和 downloader 的 `internal/wrapper`。Get Oudio 使用受控 QEMU 包；旧 Docker/四端口路径和上游通用启动方式不能直接代替该集成。保留无关未提交改动及用户的运行时数据。
+本仓库是 Get Oudio 使用的 wrapper-lite fork，上游来源为 `SyngUp/wrapper`。同步上游前确认当前工作树、来源修订及代码差异，并核对相邻 `get-oudio` 的 `AppleMusicQEMUProcess`、`AppleMusicRuntimeManager` 和 downloader 的 `internal/wrapper`。Get Oudio 使用受控 QEMU 包；旧 Docker/四端口路径和上游通用启动方式不能直接代替该集成。保留无关未提交改动及用户的运行时数据。
 
 ## 协议与凭据
 
@@ -10,4 +10,4 @@ QEMU 登录使用 `--login-stdin`，账号、密码及后续验证码从标准�
 
 ## 制品与验证
 
-macOS arm64 QEMU 包须包含 launcher、guest 资产、QEMU 可执行文件及其非系统动态库和模块；`.github/scripts/bundle-macos-qemu.sh` 与构建工作流是打包入口。修改构建、启动或依赖时检查可执行权限、Mach-O 架构、`otool -L` 的依赖闭包、嵌套签名，以及在无构建机 Homebrew 依赖的 macOS 环境启动并请求 `/status`。发布制品须固定来源提交和 SHA-256；空 `regions` 的启动检查只证明服务可启动，登录、实际 2FA、缓存重启和受影响格式的真实下载要在 Get Oudio 签名安装链路分别验收，未发生的挑战明确记为未验收。纯文档改动运行 `git diff --check`。
+macOS arm64 QEMU 包须包含 launcher、guest 资产、QEMU 可执行文件及其非系统动态库和模块；构建工作流固定可兼容 macOS 14 的宿主程序及依赖，只复用已校验的 `qemu/bin` 与 `qemu/lib`；更新宿主时用 `.github/scripts/bundle-macos-qemu.sh` 重新打包并检查最低系统版本。修改构建、启动或依赖时检查可执行权限、Mach-O 架构、`otool -L` 的依赖闭包、嵌套签名，以及在无构建机 Homebrew 依赖的 macOS 环境启动并请求 `/status`。发布制品须固定来源提交和 SHA-256；空 `regions` 的启动检查只证明服务可启动，登录、实际 2FA、缓存重启和受影响格式的真实下载要在 Get Oudio 签名安装链路分别验收，未发生的挑战明确记为未验收。纯文档改动运行 `git diff --check`。

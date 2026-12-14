@@ -15,6 +15,11 @@
 /bin/busybox ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
 /bin/busybox ip route add default via 10.0.2.2 dev eth0 2>/dev/null || true
 
+# Slirp answers DNS at 10.0.2.3 and forwards it to the host's resolvers, so the
+# Android layer does not need a hardcoded public resolver.
+/bin/busybox mkdir -p /etc
+/bin/busybox echo "nameserver 10.0.2.3" > /etc/resolv.conf
+
 # Data disk (virtio-blk over PCI + ext4)
 /bin/busybox insmod /virtio.ko 2>/dev/null || true
 /bin/busybox insmod /virtio_ring.ko 2>/dev/null || true
@@ -31,9 +36,13 @@
 /bin/busybox mkdir -p /data
 for _ in 1 2 3 4 5 6 7 8 9 10; do
     [ -e /dev/vda ] && break
-    sleep 1
+    /bin/busybox sleep 1
 done
-/bin/busybox mount -t ext4 /dev/vda /data 2>/dev/null || echo "[init] data disk mount failed"
+/bin/busybox mount -t ext4 /dev/vda /data 2>/dev/null || {
+    echo "[init] data disk mount failed"
+    /bin/busybox poweroff -f
+    exit 1
+}
 
 # Host-provided non-sensitive lite args, one argument per line. Keep them in
 # the initramfs rather than on the persistent data disk.
@@ -49,9 +58,11 @@ fi
 if [ -s /run/lite-qemu-args ]; then
     echo "[init] wrapper-lite QEMU guest (custom args from file)"
     LITE_ARGS_FILE=/run/lite-qemu-args /system/bin/lite
+    /bin/busybox sync
+    /bin/busybox umount /data || true
     echo "[init] lite exited, powering off..."
     /bin/busybox poweroff -f
 else
-    echo "[init] wrapper-lite QEMU guest booting..."
-    exec /system/bin/lite --base-dir /data --host 0.0.0.0 --port 8080
+    echo "[init] missing guest configuration"
+    /bin/busybox poweroff -f
 fi

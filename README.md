@@ -2,7 +2,7 @@
 
 A lightweight single-port HTTP wrapper for Apple Music decryption.
 
-It provides five endpoints on one HTTP port: M3U8, Key, Lyrics, License, and WebPlayback.
+It provides six endpoints on one HTTP port: M3U8, Key, Lyrics, License, WebPlayback, and Status.
 
 > **Recommended way to run**: use the `wrapper-lite-qemu` launcher — it boots a
 > self-contained QEMU guest and forwards the HTTP API to the host, so you don't
@@ -98,6 +98,25 @@ docker run --privileged -p 12340:12340 \
   wrapper-lite:local
 ```
 
+### Prebuilt image (GHCR)
+
+Every push to `lite` publishes the image to GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/worldobservationlog/wrapper-lite:latest
+docker run --privileged -p 12340:12340 \
+  -v ./rootfs/data:/app/rootfs/data \
+  -e USERNAME=... -e PASSWORD=... \
+  ghcr.io/worldobservationlog/wrapper-lite:latest
+```
+
+Tags: `latest` and `lite` follow the `lite` branch, and `sha-<commit>` pins
+one build. The image is `linux/amd64` only, because the bundled Android
+libraries are x86_64.
+
+The package is private when first published; set its visibility to public in
+the package settings if anonymous pulls should work.
+
 ## HTTP API
 
 All responses use:
@@ -108,8 +127,8 @@ All responses use:
 
 | Endpoint | Method | Parameters |
 |----------|--------|------------|
-| `/m3u8` | GET | `adamId` |
-| `/key` | GET | `adamId`, `uri` (required; the prefetch `skd://itunes.apple.com/P000000000/s1/e1` is rejected unless `adamId=0`) |
+| `/m3u8` | GET | `adamId`; response carries `m3u8` and `assets[]` (`url`, `sinfs[]` with `id`, `sinf2Len`, base64 `sinf2`), taken from the same purchase response; the sinf2 blobs are re-wrapped on every request and only valid for that response |
+| `/key` | GET | `adamId`, `uri` (required; the prefetch `skd://itunes.apple.com/P000000000/s1/e1` is rejected unless `adamId=0`); `contentKey` is the KD-converted short key (base64), or the raw CKC when no conversion is captured |
 | `/lyrics` | GET | `adamId`, optional `language`, optional `syllable` (`1`=word-timed syllable-lyrics with translations/romanization, `0`=line-timed lyrics converted in-wrapper **and still carrying translations/romanization as whole-line text**), optional `script` (transliteration script, default `en-Latn`) |
 | `/webplayback` | GET | `adamId` |
 | `/license` | POST | JSON: `adamId`, `challenge`, `uri`, optional `drm-type` (`wv`=Widevine (default), `pr`=PlayReady) |
@@ -125,12 +144,16 @@ All responses use:
 | `--host` | `127.0.0.1` | listen address |
 | `--port` | `12340` | listen port |
 | `--base-dir` | `data` | data directory |
+| `--dns` | auto | comma-separated resolvers for the Android layer; falls back to `/etc/resolv.conf`, then the built-in `8.8.8.8,8.8.4.4` |
+| `--ca-bundle` | `/system/etc/security/cacert.pem` | CA bundle used while TLS verification is on |
+| `--tls` | `auto` | TLS version for the API requests and the Apple libraries: `auto` tries TLS 1.3 first and retries with the default handshake if 1.3 is refused, `1.3` forces 1.3, `default` keeps libcurl's choice |
 | `--device-info` | auto | override the entire device-info string (see [Device info](#device-info)) |
 | `--proxy` | — | proxy URL |
-| `--debug` | off | debug logging; disables SSL verify in Release |
+| `--debug` | off | debug logging only |
 | `--log-level` | `info` | `debug`, `info`, `warn`, `error` |
 | `--log-file` | — | log file path |
 | `--token-refresh-interval` | `1800` | background refresh interval in seconds |
+| `--cors` | off | send CORS headers (`Access-Control-Allow-Origin: *`) and answer `OPTIONS` preflights so browser pages on any origin can call the API; the API has no authentication, so only enable it on instances you trust to be reachable |
 
 ## Device info
 
@@ -157,7 +180,7 @@ Pass `--device-info <string>` to override the entire string explicitly.
 
 | Argument | Default | Description |
 |----------|---------|-------------|
-| `--host <addr>` | `127.0.0.1` | host address the forwarded port binds to (`0.0.0.0` to expose) |
+| `--host <addr>` | `127.0.0.1` | host address (loopback only) |
 | `--host-port <port>` | `12340` | host port |
 | `--guest-port <port>` | `12340` | guest port |
 | `--guest-host <addr>` | `0.0.0.0` | address the guest lite listens on (must be reachable by QEMU forwarding) |
@@ -170,19 +193,32 @@ Environment variables (fallbacks; command-line flags take precedence):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `LITE_QEMU_HOST` | `127.0.0.1` | host address the forwarded port binds to |
+| `LITE_QEMU_HOST` | `127.0.0.1` | host address (loopback only) |
 | `HOST_PORT` | `12340` | host port |
 | `GUEST_PORT` | `12340` | guest port |
 | `LITE_GUEST_HOST` | `0.0.0.0` | address the guest lite listens on |
 | `MEMORY` | `512` | guest memory in MB |
 | `SMP` | `2` | guest CPU count |
+| `LITE_DNS` | — | forwarded to the guest as `--dns` |
 | `LITE_QEMU_ACCEL` | auto | force acceleration |
 | `QEMU_BIN` | auto | QEMU binary path |
 
 ## Build notes
 
-- Release: SSL verification is enabled by default. Pass `--debug` to disable it temporarily.
-- Debug: SSL verification is disabled by default.
+- Both release and debug builds verify TLS certificates with the bundled
+  Mozilla CA bundle at `/system/etc/security/cacert.pem`. Use `--ca-bundle` to
+  choose a different trust store. `--debug` only adjusts logging.
+- DNS: the Android layer uses `--dns` / `LITE_DNS` when given, otherwise the
+  host's `/etc/resolv.conf`; the built-in `8.8.8.8,8.8.4.4` is only a
+  last-resort fallback.
+
+## Security
+
+- TLS verification and the resolver defaults are described under
+  [Build notes](#build-notes).
+- The HTTP API has no authentication. It listens on `127.0.0.1` by default;
+  binding to `0.0.0.0` (as the Docker image does) exposes the logged-in
+  account to anyone who can reach the port.
 
 ## License
 

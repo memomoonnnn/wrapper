@@ -27,7 +27,8 @@ bool read_stdin_line(std::string& value, size_t max_length, bool hide_input) {
     while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
         --length;
     }
-    bool valid = static_cast<size_t>(length) <= max_length;
+    bool valid = static_cast<size_t>(length) <= max_length &&
+                 !memchr(line, 0, length) && !memchr(line, '\r', length);
     if (valid) value.assign(line, static_cast<size_t>(length));
     if (line) {
         volatile char* sensitive = line;
@@ -42,9 +43,6 @@ void dialogHandler(long j, struct shared_ptr* protoDialogPtr,
     (void)respHandler;
     const char* const title = std_string_data(
         _ZNK17storeservicescore14ProtocolDialog5titleEv(protoDialogPtr->obj));
-    LOG_INFO("dialogHandler: {title: %s, message: %s}", title,
-             std_string_data(_ZNK17storeservicescore14ProtocolDialog7messageEv(protoDialogPtr->obj)));
-
     unsigned char ptr[72];
     memset(ptr + 8, 0, 16);
     *(void**)(ptr) = &_ZTVNSt6__ndk120__shared_ptr_emplaceIN17storeservicescore22ProtocolDialogResponseENS_9allocatorIS2_EEEE + 2;
@@ -56,8 +54,6 @@ void dialogHandler(long j, struct shared_ptr* protoDialogPtr,
         int found = 0;
         for (struct shared_ptr* b = (struct shared_ptr*)butVec->begin;
              b != (struct shared_ptr*)butVec->end; ++b) {
-            LOG_DEBUG("signin button: %s",
-                      std_string_data(_ZNK17storeservicescore14ProtocolButton5titleEv(b->obj)));
             if (strcmp("Use Existing Apple ID",
                        std_string_data(_ZNK17storeservicescore14ProtocolButton5titleEv(b->obj))) == 0) {
                 _ZN17storeservicescore22ProtocolDialogResponse17setSelectedButtonERKNSt6__ndk110shared_ptrINS_14ProtocolButtonEEE(diagResp.obj, b);
@@ -66,12 +62,6 @@ void dialogHandler(long j, struct shared_ptr* protoDialogPtr,
             }
         }
         LOG_DEBUG("signin button selected: %s", found ? "yes" : "NO");
-    } else {
-        for (struct shared_ptr* b = (struct shared_ptr*)butVec->begin;
-             b != (struct shared_ptr*)butVec->end; ++b) {
-            LOG_INFO("button %p: %s", b->obj,
-                     std_string_data(_ZNK17storeservicescore14ProtocolButton5titleEv(b->obj)));
-        }
     }
     _ZN20androidstoreservices28AndroidPresentationInterface28handleProtocolDialogResponseERKlRKNSt6__ndk110shared_ptrIN17storeservicescore22ProtocolDialogResponseEEE(
         apInf.obj, &j, &diagResp);
@@ -82,20 +72,14 @@ void credentialHandler(struct shared_ptr* credReqPtr,
     (void)credRespHandler;
     const uint8_t need2FA =
         _ZNK17storeservicescore18CredentialsRequest28requiresHSA2VerificationCodeEv(credReqPtr->obj);
-    LOG_INFO("credentialHandler: {title: %s, message: %s, 2FA: %s}",
-             std_string_data(_ZNK17storeservicescore18CredentialsRequest5titleEv(credReqPtr->obj)),
-             std_string_data(_ZNK17storeservicescore18CredentialsRequest7messageEv(credReqPtr->obj)),
-             need2FA ? "true" : "false");
-
-    int passLen = amPassword ? (int)strlen(amPassword) : 0;
-
     if (need2FA) {
         std::string path = std::string(g_base_dir) + "/2fa.txt";
         bool got_code = false;
         if (g_code_from_stdin || (!g_code_from_file && isatty(STDIN_FILENO))) {
             LOG_INFO("waiting for 2FA code on stdin");
             std::string code;
-            if (read_stdin_line(code, 6, true) && !code.empty() && amPassword) {
+            if (read_stdin_line(code, 6, true) && code.size() == 6 &&
+                code.find_first_not_of("0123456789") == std::string::npos && amPassword) {
                 std::string combined(amPassword);
                 combined += code;
                 free(amPassword);
@@ -110,23 +94,24 @@ void credentialHandler(struct shared_ptr* credReqPtr,
             if (!file_exists(path.c_str())) {
                 LOG_WARN("Enter your 2FA code into %s/2fa.txt", g_base_dir);
                 int count = 0;
-                while (!file_exists(path.c_str()) && count < 20) {
+                while (!file_exists(path.c_str()) && count < 200) {
                     sleep(3);
                     count++;
                 }
                 if (!file_exists(path.c_str())) {
-                    LOG_WARN("2FA code timeout (60s), aborting login");
+                    LOG_WARN("2FA code timeout (600s), aborting login");
                     exit(1);
                 }
             }
             FILE* fp = fopen(path.c_str(), "r");
             if (fp) {
                 if (amPassword) {
-                    char tmp[64];
-                    snprintf(tmp, sizeof(tmp), "%s", amPassword);
-                    if (fscanf(fp, "%6s", tmp + passLen) == 1) {
+                    char code[7] = {};
+                    if (fscanf(fp, "%6[0-9]", code) == 1 && strlen(code) == 6) {
+                        std::string combined(amPassword);
+                        combined += code;
                         free(amPassword);
-                        amPassword = strdup(tmp);
+                        amPassword = strdup(combined.c_str());
                     }
                 }
                 fclose(fp);
@@ -176,16 +161,10 @@ bool login(struct shared_ptr ctx) {
     if (!resp || !resp->obj) return false;
     int respType = _ZNK17storeservicescore20AuthenticateResponse12responseTypeEv(resp->obj);
     if (respType != 6) {
-        const char* customer_msg = std_string_data(
-            _ZNK17storeservicescore20AuthenticateResponse15customerMessageEv(resp->obj));
-        if (customer_msg && *customer_msg) {
-            LOG_WARN("server message: %s", customer_msg);
-        }
         struct shared_ptr* err = _ZNK17storeservicescore20AuthenticateResponse5errorEv(resp->obj);
         if (err && err->obj) {
             int code = _ZNK17storeservicescore19StoreErrorCondition9errorCodeEv(err->obj);
-            const char* what = _ZNK17storeservicescore19StoreErrorCondition4whatEv(err->obj);
-            LOG_WARN("auth error: code=%d, message=%s", code, what ? what : "none");
+            LOG_WARN("auth error: code=%d", code);
         } else {
             LOG_WARN("auth failed: response type %d", respType);
         }
