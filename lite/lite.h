@@ -84,6 +84,7 @@ struct CurlSlist {
 /* ---- Apple API helpers ---- */
 struct AppleApi {
     static std::string getDevToken();
+    static const char* verifySession(const std::string& devToken, const std::string& musicToken);
     static std::string getLyrics(const std::string& adamId,
                                   const std::string& region,
                                   const std::string& language,
@@ -156,5 +157,5 @@ void setup_services();
 bool cache_login_tokens();
 /* Fetch STOREFRONT_ID/dev token/music token and persist STOREFRONT_ID + MUSIC_TOKEN,
  * without touching the shared g_tokens state (background refresh helper). */
-bool refresh_tokens(std::string& out_storefront, std::string& out_dev_token, std::string& out_music_token);
+bool refresh_tokens(std::string& out_storefront, std::string& out_dev_token, std::string& out_music_token, bool allow_cached_music = true);
 extern void* FHinstance;

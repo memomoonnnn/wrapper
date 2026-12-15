@@ -36,6 +36,12 @@ jobs:
           cmake --build build --target wrapper_lite_exe wrapper_lite_rootless_exe -j$(nproc)
           cmake --build build -j$(nproc)
 
+      - name: Check authentication status classification
+        run: |
+          cc -c build/_deps/cjson-src/cJSON.c -o build/test-cjson.o
+          c++ -std=c++11 -Wall -Werror -Ilite -Ibuild/_deps/cjson-src tests/session_status.cpp build/test-cjson.o -o build/test-session
+          build/test-session
+
       - name: Build QEMU assets
         run: |
           chmod +x qemu/*.sh
@@ -348,6 +354,8 @@ jobs:
           done
           [[ -n "$ok" ]]
           grep -q '"code":0' status.json
+          grep -q '"auth_state":"login_required"' status.json
+          curl -fsS --max-time 5 'http://127.0.0.1:12340/status?verify=1' | grep -q '"auth_state":"login_required"'
           grep -q 'qemu=.*qemu/bin/qemu-system-x86_64' pkg/qemu.log
 
       - name: Stop the guest
@@ -419,6 +427,8 @@ jobs:
           done
           [ -n "$ok" ] || { echo "::error::the service never answered on 127.0.0.1:12340"; exit 1; }
           grep -q '"code":0' status.json
+          grep -q '"auth_state":"login_required"' status.json
+          curl -fsS --max-time 5 'http://127.0.0.1:12340/status?verify=1' | grep -q '"auth_state":"login_required"'
           # the launcher must have started the QEMU that ships with the package
           grep -q 'qemu=.*qemu/bin/qemu-system-x86_64' pkg/qemu.log
 

@@ -786,13 +786,28 @@ int main(int argc, char* argv[]) {
     svr.Get("/webplayback", handle_webplayback);
     svr.Post("/license", handle_license);
 
-    svr.Get("/status", [](const httplib::Request&, httplib::Response& res) {
-        std::string storefront;
+    svr.Get("/status", [](const httplib::Request& req, httplib::Response& res) {
+        const bool verify = req.get_param_value("verify") == "1";
+        std::string storefront, music, dev;
+        const char* state;
         {
             std::lock_guard<std::mutex> lock(g_tokens_mutex);
             storefront = g_tokens.storefront_id;
+            state = g_tokens.music_token.empty() ? "login_required" : "cached";
+            if (verify) {
+                music = g_tokens.music_token;
+                dev = g_web_dev_token.empty() ? g_tokens.dev_token : g_web_dev_token;
+            }
         }
+        if (verify) {
+            // Do not hold the refresh lock over the network or invalidate a newer session.
+            state = AppleApi::verifySession(dev, music);
+            std::lock_guard<std::mutex> lock(g_tokens_mutex);
+            if (music != g_tokens.music_token) state = "unknown";
+        }
+        res.set_header("Cache-Control", "no-store");
         cJSON* data = cJSON_CreateObject();
+        cJSON_AddStringToObject(data, "auth_state", state);
         /* Regions this wrapper can serve.  Single-account for now, but the
            array shape mirrors wrapper-manager's StatusData.regions and
            prepares for future multi-wrapper aggregation. */

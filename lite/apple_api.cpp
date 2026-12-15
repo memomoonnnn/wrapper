@@ -1,4 +1,5 @@
 #include "lite.h"
+#include "session_status.h"
 #include "cJSON.h"
 #include "logger.h"
 #include <cstdarg>
@@ -145,6 +146,26 @@ static bool performRequest(CurlEasy& curl) {
         curl.setOptLong(CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_3);
     }
     return curl.perform();
+}
+
+const char* AppleApi::verifySession(const std::string& devToken, const std::string& musicToken) {
+    if (musicToken.empty()) return "login_required";
+    if (devToken.empty()) return "unknown";
+    CurlEasy curl;
+    if (!curl.ok) return "unknown";
+    std::string response;
+    CurlSlist headers;
+    headers.append(("Authorization: Bearer " + devToken).c_str());
+    headers.append(("Music-User-Token: " + musicToken).c_str());
+    headers.append("Origin: https://music.apple.com");
+    if (!curl.setOptStr(CURLOPT_URL, "https://api.music.apple.com/v1/me/storefront") ||
+        !curl.setOptPtr(CURLOPT_HTTPHEADER, headers.list) ||
+        !curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback) ||
+        !curl.setOptPtr(CURLOPT_WRITEDATA, &response) ||
+        !curl.setOptLong(CURLOPT_TIMEOUT_MS, 4000L) || !performRequest(curl)) {
+        return "unknown";
+    }
+    return storefront_auth_state(curl.getResponseCode(), response);
 }
 
 /* ---- Token management (base_dir-aware, atomic writes) ---- */
