@@ -120,10 +120,13 @@ static char* get_dev_token_impl() {
         return nullptr;
     }
     struct shared_ptr* urlResp = _ZNK17storeservicescore10URLRequest8responseEv(urlRequest);
+    if (!urlResp || !urlResp->obj) return nullptr;
     struct shared_ptr* resp = _ZNK17storeservicescore11URLResponse18underlyingResponseEv(urlResp->obj);
+    if (!resp || !resp->obj) return nullptr;
     void* http_message_obj = resp->obj;
     void** data_ptr_location = (void**)((char*)http_message_obj + 48);
     void* data_ptr = *data_ptr_location;
+    if (!data_ptr) return nullptr;
     char* respBody = _ZNK13mediaplatform4Data5bytesEv(data_ptr);
     if (!respBody) return nullptr;
     std::string respBodyStr(respBody, strnlen(respBody, 4096));
@@ -190,10 +193,13 @@ static char* get_music_user_token_impl(const char* authToken, const char* storef
         return nullptr;
     }
     struct shared_ptr* urlResp = _ZNK17storeservicescore10URLRequest8responseEv(urlRequest);
+    if (!urlResp || !urlResp->obj) return nullptr;
     struct shared_ptr* resp = _ZNK17storeservicescore11URLResponse18underlyingResponseEv(urlResp->obj);
+    if (!resp || !resp->obj) return nullptr;
     void* http_message_obj = resp->obj;
     void** data_ptr_location = (void**)((char*)http_message_obj + 48);
     void* data_ptr = *data_ptr_location;
+    if (!data_ptr) return nullptr;
     char* respBody = _ZNK13mediaplatform4Data5bytesEv(data_ptr);
     if (!respBody) return nullptr;
     std::string respBodyStr(respBody, strnlen(respBody, 4096));

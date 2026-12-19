@@ -1,5 +1,6 @@
 #include "lite.h"
 #include "session_status.h"
+#include "ttml_utils.h"
 #include "cJSON.h"
 #include "logger.h"
 #include <cstdarg>
@@ -14,111 +15,105 @@
 #include <mutex>
 
 /* ---- dlopen-based libcurl wrapper ---- */
-static void* curl_lib = nullptr;
-static std::mutex g_curl_mutex;
-static void* getCurl() {
-    std::lock_guard<std::mutex> lock(g_curl_mutex);
-    if (!curl_lib) {
-        curl_lib = dlopen("libcurl.so", RTLD_LAZY | RTLD_LOCAL);
-        if (!curl_lib) {
+struct CurlApi {
+    using init_t = void* (*)();
+    using cleanup_t = void (*)(void*);
+    using setopt_t = int (*)(void*, int, ...);
+    using perform_t = int (*)(void*);
+    using getinfo_t = int (*)(void*, int, ...);
+    using slist_append_t = void* (*)(void*, const char*);
+    using slist_free_all_t = void (*)(void*);
+
+    void* lib = nullptr;
+    init_t init = nullptr;
+    cleanup_t cleanup = nullptr;
+    setopt_t setopt = nullptr;
+    perform_t perform = nullptr;
+    getinfo_t getinfo = nullptr;
+    slist_append_t slist_append = nullptr;
+    slist_free_all_t slist_free_all = nullptr;
+};
+
+static const CurlApi& getCurlApi() {
+    static CurlApi api;
+    static std::once_flag once;
+    std::call_once(once, []() {
+        api.lib = dlopen("libcurl.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!api.lib) {
             LOG_WARN("failed to dlopen libcurl.so: %s", dlerror());
+            return;
         }
-    }
-    return curl_lib;
+        api.init = (CurlApi::init_t)dlsym(api.lib, "curl_easy_init");
+        api.cleanup = (CurlApi::cleanup_t)dlsym(api.lib, "curl_easy_cleanup");
+        api.setopt = (CurlApi::setopt_t)dlsym(api.lib, "curl_easy_setopt");
+        api.perform = (CurlApi::perform_t)dlsym(api.lib, "curl_easy_perform");
+        api.getinfo = (CurlApi::getinfo_t)dlsym(api.lib, "curl_easy_getinfo");
+        api.slist_append = (CurlApi::slist_append_t)dlsym(api.lib, "curl_slist_append");
+        api.slist_free_all = (CurlApi::slist_free_all_t)dlsym(api.lib, "curl_slist_free_all");
+    });
+    return api;
 }
+
 CurlEasy::CurlEasy() : handle(nullptr), ok(false) {
-    void* lib = getCurl();
-    if (!lib) return;
-    typedef void* (*curl_easy_init_t)();
-    curl_easy_init_t init = (curl_easy_init_t)dlsym(lib, "curl_easy_init");
-    if (!init) { LOG_WARN("curl_easy_init not found"); return; }
-    handle = init();
+    const CurlApi& api = getCurlApi();
+    if (!api.init) {
+        if (api.lib) LOG_WARN("curl_easy_init not found");
+        return;
+    }
+    handle = api.init();
     ok = (handle != nullptr);
 }
 
 CurlEasy::~CurlEasy() {
     if (handle) {
-        void* lib = getCurl();
-        if (!lib) return;
-        typedef void (*curl_easy_cleanup_t)(void*);
-        curl_easy_cleanup_t cleanup = (curl_easy_cleanup_t)dlsym(lib, "curl_easy_cleanup");
-        if (cleanup) cleanup(handle);
+        const CurlApi& api = getCurlApi();
+        if (api.cleanup) api.cleanup(handle);
     }
-}
-
-bool CurlEasy::setOptInt(int opt, int val) {
-    if (!handle) return false;
-    void* lib = getCurl();
-    if (!lib) return false;
-    typedef int (*curl_easy_setopt_t)(void*, int, int);
-    curl_easy_setopt_t setopt = (curl_easy_setopt_t)dlsym(lib, "curl_easy_setopt");
-    return setopt && setopt(handle, opt, val) == 0;
 }
 
 bool CurlEasy::setOptStr(int opt, const char* str) {
     if (!handle) return false;
-    void* lib = getCurl();
-    if (!lib) return false;
-    typedef int (*curl_easy_setopt_t)(void*, int, const char*);
-    curl_easy_setopt_t setopt = (curl_easy_setopt_t)dlsym(lib, "curl_easy_setopt");
-    return setopt && setopt(handle, opt, str) == 0;
+    const CurlApi& api = getCurlApi();
+    return api.setopt && api.setopt(handle, opt, str) == 0;
 }
 
 bool CurlEasy::setOptLong(int opt, long val) {
     if (!handle) return false;
-    void* lib = getCurl();
-    if (!lib) return false;
-    typedef int (*curl_easy_setopt_t)(void*, int, long);
-    curl_easy_setopt_t setopt = (curl_easy_setopt_t)dlsym(lib, "curl_easy_setopt");
-    return setopt && setopt(handle, opt, val) == 0;
+    const CurlApi& api = getCurlApi();
+    return api.setopt && api.setopt(handle, opt, val) == 0;
 }
 
 bool CurlEasy::setOptPtr(int opt, void* ptr) {
     if (!handle) return false;
-    void* lib = getCurl();
-    if (!lib) return false;
-    typedef int (*curl_easy_setopt_t)(void*, int, ...);
-    curl_easy_setopt_t setopt = (curl_easy_setopt_t)dlsym(lib, "curl_easy_setopt");
-    return setopt && setopt(handle, opt, ptr) == 0;
+    const CurlApi& api = getCurlApi();
+    return api.setopt && api.setopt(handle, opt, ptr) == 0;
 }
 
 bool CurlEasy::perform() {
     if (!handle) return false;
-    void* lib = getCurl();
-    if (!lib) return false;
-    typedef int (*curl_easy_perform_t)(void*);
-    curl_easy_perform_t perf = (curl_easy_perform_t)dlsym(lib, "curl_easy_perform");
-    return perf && perf(handle) == 0;
+    const CurlApi& api = getCurlApi();
+    return api.perform && api.perform(handle) == 0;
 }
 
 long CurlEasy::getResponseCode() {
     if (!handle) return -1;
-    void* lib = getCurl();
-    if (!lib) return -1;
-    typedef int (*curl_easy_getinfo_t)(void*, int, long*);
-    curl_easy_getinfo_t gi = (curl_easy_getinfo_t)dlsym(lib, "curl_easy_getinfo");
-    if (!gi) return -1;
+    const CurlApi& api = getCurlApi();
+    if (!api.getinfo) return -1;
     long code = 0;
-    gi(handle, CURLINFO_RESPONSE_CODE, &code);
+    api.getinfo(handle, CURLINFO_RESPONSE_CODE, &code);
     return code;
 }
 
 CurlSlist::~CurlSlist() {
     if (list) {
-        void* lib = getCurl();
-        if (!lib) return;
-        typedef void (*curl_slist_free_all_t)(void*);
-        curl_slist_free_all_t sf = (curl_slist_free_all_t)dlsym(lib, "curl_slist_free_all");
-        if (sf) sf(list);
+        const CurlApi& api = getCurlApi();
+        if (api.slist_free_all) api.slist_free_all(list);
     }
 }
 
 void CurlSlist::append(const char* str) {
-    void* lib = getCurl();
-    if (!lib) return;
-    typedef void* (*curl_slist_append_t)(void*, const char*);
-    curl_slist_append_t sa = (curl_slist_append_t)dlsym(lib, "curl_slist_append");
-    if (sa) list = sa(list, str);
+    const CurlApi& api = getCurlApi();
+    if (api.slist_append) list = api.slist_append(list, str);
 }
 
 /* ---- Write callback: append to string ---- */
@@ -130,8 +125,10 @@ static size_t writeCallback(char* data, size_t size, size_t nmemb, void* userp) 
 }
 
 // Never allow diagnostics to weaken certificate validation.
-static bool apply_tls(CurlEasy& curl) {
-    return curl.setOptLong(CURLOPT_SSL_VERIFYPEER, 1L)
+static bool apply_tls(CurlEasy& curl, long connectTimeoutMs = 5000L) {
+    return curl.setOptLong(CURLOPT_NOSIGNAL, 1L)
+        && curl.setOptLong(CURLOPT_CONNECTTIMEOUT_MS, connectTimeoutMs)
+        && curl.setOptLong(CURLOPT_SSL_VERIFYPEER, 1L)
         && curl.setOptLong(CURLOPT_SSL_VERIFYHOST, 2L)
         && curl.setOptStr(CURLOPT_CAINFO, get_ca_bundle());
 }
@@ -140,8 +137,8 @@ static bool apply_tls(CurlEasy& curl) {
  * as music.apple.com while 1.3 passes.  The curl_easy_perform hook retries
  * the transfer with the default handshake when 1.3 is refused; --tls selects
  * the mode (auto / 1.3 / default). */
-static bool performRequest(CurlEasy& curl) {
-    if (!apply_tls(curl)) return false;
+static bool performRequest(CurlEasy& curl, long connectTimeoutMs = 5000L) {
+    if (!apply_tls(curl, connectTimeoutMs)) return false;
     if (g_tls_mode != TLS_MODE_DEFAULT) {
         curl.setOptLong(CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_3);
     }
@@ -162,7 +159,7 @@ const char* AppleApi::verifySession(const std::string& devToken, const std::stri
         !curl.setOptPtr(CURLOPT_HTTPHEADER, headers.list) ||
         !curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback) ||
         !curl.setOptPtr(CURLOPT_WRITEDATA, &response) ||
-        !curl.setOptLong(CURLOPT_TIMEOUT_MS, 4000L) || !performRequest(curl)) {
+        !curl.setOptLong(CURLOPT_TIMEOUT_MS, 4000L) || !performRequest(curl, 3000L)) {
         return "unknown";
     }
     return storefront_auth_state(curl.getResponseCode(), response);
@@ -232,8 +229,8 @@ std::string AppleApi::getDevToken() {
     curl.setOptStr(CURLOPT_URL, "https://music.apple.com");
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &html);
-    curl.setOptInt(CURLOPT_FOLLOWLOCATION, 1);
-    curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
+    curl.setOptLong(CURLOPT_FOLLOWLOCATION, 1L);
+    curl.setOptLong(CURLOPT_TIMEOUT_MS, 15000L);
     curl.setOptStr(CURLOPT_USERAGENT, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36");
     curl.setOptStr(CURLOPT_ACCEPT_ENCODING, "");
     if (!performRequest(curl)) { LOG_WARN("devtoken: fetch music.apple.com failed"); return ""; }
@@ -250,8 +247,8 @@ std::string AppleApi::getDevToken() {
     jsCurl.setOptStr(CURLOPT_URL, ("https://music.apple.com" + jsPath).c_str());
     jsCurl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     jsCurl.setOptPtr(CURLOPT_WRITEDATA, &js);
-    jsCurl.setOptInt(CURLOPT_FOLLOWLOCATION, 1);
-    jsCurl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
+    jsCurl.setOptLong(CURLOPT_FOLLOWLOCATION, 1L);
+    jsCurl.setOptLong(CURLOPT_TIMEOUT_MS, 15000L);
     jsCurl.setOptStr(CURLOPT_ACCEPT_ENCODING, "");
     if (!performRequest(jsCurl)) { LOG_WARN("devtoken: fetch js failed"); return ""; }
     LOG_DEBUG("devtoken: js size=%zu", js.size());
@@ -264,65 +261,6 @@ std::string AppleApi::getDevToken() {
 }
 
 /* ---- Lyrics ---- */
-/* Convert word-timed syllable TTML into line-timed form:
- *   1) itunes:timing="Word" -> "Line"
- *   2) strip per-word <span> wrappers everywhere (main <p> lines as well as
- *      the <text> entries inside <translations> and <transliterations>), so
- *      translations/transliterations stay available in the line-timed output
- *      as whole-sentence text keyed by the same itunes:key (L1..) as the
- *      main lyrics.
- *   3) collapse runs of 2+ spaces to a single space inside <p> and <text>
- *      content (Apple's romanization spans keep double spaces between words;
- *      the main lyrics text is unchanged). */
-static std::string collapseSpaces(const std::string& s) {
-    std::string out;
-    out.reserve(s.size());
-    bool prevSpace = false;
-    for (char c : s) {
-        if (c == ' ') {
-            if (!prevSpace) out += c;
-            prevSpace = true;
-        } else {
-            out += c;
-            prevSpace = false;
-        }
-    }
-    return out;
-}
-
-static std::string syllableTtmlToPlain(std::string tt) {
-    size_t p;
-    if ((p = tt.find("itunes:timing=\"Word\"")) != std::string::npos) {
-        tt.replace(p, strlen("itunes:timing=\"Word\""), "itunes:timing=\"Line\"");
-    }
-    /* strip <span ...> and </span> */
-    std::string out;
-    out.reserve(tt.size());
-    for (size_t i = 0; i < tt.size();) {
-        if (tt.compare(i, 6, "<span ") == 0) {
-            size_t close = tt.find('>', i);
-            i = (close == std::string::npos) ? tt.size() : close + 1;
-        } else if (tt.compare(i, 7, "</span>") == 0) {
-            i += 7;
-        } else {
-            out += tt[i++];
-        }
-    }
-    tt.swap(out);
-    /* normalize spaces inside tag content (<p>, <text>, <span> remnants gone) */
-    size_t pos = 0;
-    while (pos < tt.size()) {
-        size_t open = tt.find('<', pos);
-        if (open == std::string::npos) { tt.replace(pos, std::string::npos, collapseSpaces(tt.substr(pos))); break; }
-        size_t close = tt.find('>', open);
-        if (close == std::string::npos) break;
-        /* text between previous '>' and this '<' */
-        if (open > pos) tt.replace(pos, open - pos, collapseSpaces(tt.substr(pos, open - pos)));
-        pos = close + 1;
-    }
-    return tt;
-}
-
 /* syllable=true  -> word-timed TTML from /syllable-lyrics
  * syllable=false -> line-timed TTML converted in-wrapper from the syllable
  *                   response (Apple's /lyrics endpoint output) */
@@ -349,7 +287,7 @@ std::string AppleApi::getLyrics(const std::string& adamId,
     curl.setOptStr(CURLOPT_URL, url.c_str());
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &resp);
-    curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
+    curl.setOptLong(CURLOPT_TIMEOUT_MS, 15000L);
     curl.setOptStr(CURLOPT_USERAGENT, "Music/5.7 Android/10 model/Pixel6GR1YH build/1234 (dt:66)");
 
     CurlSlist headers;
@@ -416,9 +354,9 @@ std::string AppleApi::getWebPlayback(const std::string& adamId,
     curl.setOptStr(CURLOPT_URL, "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback");
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &resp);
-    curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
+    curl.setOptLong(CURLOPT_TIMEOUT_MS, 15000L);
     curl.setOptStr(CURLOPT_POSTFIELDS, postBody.c_str());
-    curl.setOptInt(CURLOPT_POST, 1);
+    curl.setOptLong(CURLOPT_POST, 1L);
 
     CurlSlist headers;
     /* The webPlayback endpoint requires the media dev token in the
@@ -514,10 +452,10 @@ bool AppleApi::getLicense(const std::string& adamId,
     curl.setOptStr(CURLOPT_URL, "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense");
     curl.setOptPtr(CURLOPT_WRITEFUNCTION, (void*)&writeCallback);
     curl.setOptPtr(CURLOPT_WRITEDATA, &resp);
-    curl.setOptInt(CURLOPT_TIMEOUT_MS, 15000);
+    curl.setOptLong(CURLOPT_TIMEOUT_MS, 15000L);
     curl.setOptStr(CURLOPT_POSTFIELDS, postBody.c_str());
-    curl.setOptInt(CURLOPT_POST, 1);
-    curl.setOptInt(CURLOPT_POSTFIELDSIZE, (int)postBody.size());
+    curl.setOptLong(CURLOPT_POST, 1L);
+    curl.setOptLong(CURLOPT_POSTFIELDSIZE, (long)postBody.size());
 
     CurlSlist headers;
     headers.append(strfmt("Authorization: Bearer %s", devToken.c_str()).c_str());
