@@ -28,7 +28,7 @@
 extern "C" int getifaddrs(struct ifaddrs** __list_ptr) { return -1; }
 extern "C" void freeifaddrs(struct ifaddrs* __ptr) { }
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
-#define CPPHTTPLIB_THREAD_POOL_COUNT 8
+#define CPPHTTPLIB_THREAD_POOL_COUNT 16
 #endif
 #include "httplib.h"
 
@@ -59,10 +59,12 @@ static std::string g_ca_bundle;
 
 /* ---- Token state and background refresh ---- */
 static std::mutex g_tokens_mutex;
+static std::mutex g_web_dev_mutex;
 static std::string g_web_dev_token;
 static std::chrono::steady_clock::time_point g_last_web_dev_attempt;
 static std::atomic<bool> g_refresh_stop{false};
-static httplib::Server* g_svr = nullptr;
+static std::atomic<bool> g_signal_triggered{false};
+static std::atomic<httplib::Server*> g_svr{nullptr};
 static sigset_t g_signal_set;
 
 struct WebTokens {
@@ -201,27 +203,56 @@ static void save_token_cache() {
  * acquireWebPlaybackLicense (Apple returns HTTP 500), so it is only a
  * fallback when the scrape is unavailable. */
 static WebTokens get_web_tokens() {
-    std::lock_guard<std::mutex> lock(g_tokens_mutex);
-    if (g_tokens.music_token.empty()) g_tokens.music_token = get_music_token();
-    if (g_tokens.storefront_id.empty()) g_tokens.storefront_id = get_storefront();
-    g_tokens.storefront_id = normalize_storefront_id(g_tokens.storefront_id);
-    /* leave storefront empty when not logged in; do not invent "us" */
-
-    auto now = std::chrono::steady_clock::now();
-    if (g_web_dev_token.empty()) {
-        /* retry the scrape at most every 60 s until it succeeds */
-        if (g_last_web_dev_attempt == std::chrono::steady_clock::time_point{} ||
-            now - g_last_web_dev_attempt > std::chrono::seconds(60)) {
-            g_last_web_dev_attempt = now;
-            g_web_dev_token = AppleApi::getDevToken();
+    auto needs_refresh = [](const std::chrono::steady_clock::time_point& now) {
+        if (g_web_dev_token.empty()) {
+            /* retry the scrape at most every 60 s until it succeeds */
+            return g_last_web_dev_attempt == std::chrono::steady_clock::time_point{} ||
+                   now - g_last_web_dev_attempt > std::chrono::seconds(60);
         }
-    } else if (now - g_last_web_dev_attempt > std::chrono::hours(24)) {
         /* refresh the long-lived WebPlay token once a day (wrapper-manager) */
-        g_last_web_dev_attempt = now;
-        std::string fresh = AppleApi::getDevToken();
-        if (!fresh.empty()) g_web_dev_token = fresh;
+        return now - g_last_web_dev_attempt > std::chrono::hours(24);
+    };
+
+    bool should_fetch = false;
+    {
+        std::lock_guard<std::mutex> lock(g_tokens_mutex);
+        if (g_tokens.music_token.empty()) g_tokens.music_token = get_music_token();
+        if (g_tokens.storefront_id.empty()) g_tokens.storefront_id = get_storefront();
+        g_tokens.storefront_id = normalize_storefront_id(g_tokens.storefront_id);
+        /* leave storefront empty when not logged in; do not invent "us" */
+
+        auto now = std::chrono::steady_clock::now();
+        should_fetch = needs_refresh(now);
+        if (!should_fetch) {
+            WebTokens tokens;
+            tokens.dev_token = g_web_dev_token.empty() ? g_tokens.dev_token : g_web_dev_token;
+            tokens.music_token = g_tokens.music_token;
+            tokens.storefront_id = g_tokens.storefront_id;
+            return tokens;
+        }
     }
 
+    // Serialize scrapes on a dedicated lock so /status never stalls behind network I/O.
+    std::lock_guard<std::mutex> fetch_lock(g_web_dev_mutex);
+    bool do_fetch = false;
+    {
+        std::lock_guard<std::mutex> lock(g_tokens_mutex);
+        auto now = std::chrono::steady_clock::now();
+        if (needs_refresh(now)) {
+            g_last_web_dev_attempt = now;
+            do_fetch = true;
+        }
+    }
+
+    std::string fresh;
+    if (do_fetch) {
+        fresh = AppleApi::getDevToken();
+    }
+
+    std::lock_guard<std::mutex> lock(g_tokens_mutex);
+    if (!fresh.empty()) {
+        g_web_dev_token = fresh;
+    }
     WebTokens tokens;
     tokens.dev_token = g_web_dev_token.empty() ? g_tokens.dev_token : g_web_dev_token;
     tokens.music_token = g_tokens.music_token;
@@ -499,8 +530,9 @@ static void signal_worker() {
         if (sigwait(&g_signal_set, &sig) == 0) {
             if (sig == SIGINT || sig == SIGTERM) {
                 LOG_INFO("received signal %d, stopping service", sig);
+                g_signal_triggered.store(true);
                 g_refresh_stop.store(true);
-                if (g_svr) g_svr->stop();
+                if (auto* s = g_svr.load()) s->stop();
                 break;
             }
         }
@@ -757,7 +789,7 @@ int main(int argc, char* argv[]) {
     svr.set_read_timeout(10, 0);
     svr.set_write_timeout(30, 0);
     svr.set_keep_alive_max_count(256);
-    svr.set_keep_alive_timeout(30);
+    svr.set_keep_alive_timeout(10);
     svr.set_payload_max_length(1 << 20);
     svr.set_tcp_nodelay(true);
 
@@ -835,22 +867,25 @@ int main(int argc, char* argv[]) {
     });
 
     g_refresh_stop.store(false);
+    g_signal_triggered.store(false);
+    g_svr.store(&svr);
     std::thread refresh_thread(token_refresh_worker);
     std::thread sig_thread(signal_worker);
-    g_svr = &svr;
 
     LOG_INFO("wrapper-lite listening on %s:%d", g_host.c_str(), g_port);
     svr.listen(g_host.c_str(), g_port);
 
     g_refresh_stop.store(true);
-    pthread_kill(sig_thread.native_handle(), SIGTERM);
+    if (!g_signal_triggered.load()) {
+        pthread_kill(sig_thread.native_handle(), SIGTERM);
+    }
     if (refresh_thread.joinable()) refresh_thread.join();
     if (sig_thread.joinable()) sig_thread.join();
     {
         std::lock_guard<std::mutex> lock(g_tokens_mutex);
         save_token_cache();
     }
-    g_svr = nullptr;
+    g_svr.store(nullptr);
     LOG_INFO("wrapper-lite stopped");
 
     return 0;
